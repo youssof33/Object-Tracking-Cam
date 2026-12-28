@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Downloaded model weights (run laptop/download_model.py)
+*.pt
+
+# Arduino / PlatformIO build artifacts
+.pio/
+build/
+*.bin
+*.elf
