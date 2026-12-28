@@ -99,11 +99,12 @@ class ESP32SerialController:
         tilt = int(round(tilt))
         now = time.time()
 
-        # Skip if sending too fast or nothing changed
+        # Skip if sending too fast or nothing changed meaningfully.
+        # 2-degree hysteresis stops 1-degree back-and-forth servo hunting (shake).
         if not force:
             if (now - self.last_send_time) < self.min_send_interval:
                 return
-            if abs(pan - self.last_sent_pan) < 1 and abs(tilt - self.last_sent_tilt) < 1:
+            if abs(pan - self.last_sent_pan) < 2 and abs(tilt - self.last_sent_tilt) < 2:
                 return
 
         packet = format_angle_packet(pan, tilt)
@@ -523,29 +524,41 @@ class FaceTrackerApp:
         hyst_y = 8.0 if self.was_centered else 0.0
         is_centered = (abs(sx) <= self.deadzone_x + hyst_x) and (abs(sy) <= self.deadzone_y + hyst_y)
 
-        # Pan control
+        # Adaptive pan control: fast when face is far, very slow/braked near center
         if abs(sx) > self.deadzone_x + hyst_x:
             direction_x = 1.0 if self.invert_pan else -1.0
-            target_step = (sx * self.kp_pan) * direction_x
-            self.pan_vel = 0.70 * self.pan_vel + 0.30 * target_step
-            pan_step = max(-self.max_step_deg, min(self.max_step_deg, self.pan_vel))
-            if abs(pan_step) < 0.15:
+            ratio_x = min(1.0, (abs(sx) - self.deadzone_x) / (self.deadzone_x * 4.0))
+            kp_eff_x = self.kp_pan * (0.4 + 3.0 * ratio_x)
+            max_step_x = 0.25 + 3.0 * ratio_x
+            vel_alpha_x = 0.15 + 0.55 * ratio_x
+            target_step = (sx * kp_eff_x) * direction_x
+            if target_step * self.pan_vel < 0:
+                self.pan_vel *= 0.25  # brake hard on direction reversal (anti-overshoot)
+            self.pan_vel = (1.0 - vel_alpha_x) * self.pan_vel + vel_alpha_x * target_step
+            pan_step = max(-max_step_x, min(max_step_x, self.pan_vel))
+            if abs(pan_step) < 0.25:
                 pan_step = 0.0
             self.current_pan += pan_step
         else:
-            self.pan_vel *= 0.5
+            self.pan_vel *= 0.25
 
-        # Tilt control
+        # Adaptive tilt control: fast when face is far, very slow/braked near center
         if abs(sy) > self.deadzone_y + hyst_y:
             direction_y = -1.0 if self.invert_tilt else 1.0
-            target_step = (sy * self.kp_tilt) * direction_y
-            self.tilt_vel = 0.70 * self.tilt_vel + 0.30 * target_step
-            tilt_step = max(-self.max_step_deg, min(self.max_step_deg, self.tilt_vel))
-            if abs(tilt_step) < 0.15:
+            ratio_y = min(1.0, (abs(sy) - self.deadzone_y) / (self.deadzone_y * 4.0))
+            kp_eff_y = self.kp_tilt * (0.4 + 3.0 * ratio_y)
+            max_step_y = 0.25 + 3.0 * ratio_y
+            vel_alpha_y = 0.15 + 0.55 * ratio_y
+            target_step = (sy * kp_eff_y) * direction_y
+            if target_step * self.tilt_vel < 0:
+                self.tilt_vel *= 0.25  # brake hard on direction reversal (anti-overshoot)
+            self.tilt_vel = (1.0 - vel_alpha_y) * self.tilt_vel + vel_alpha_y * target_step
+            tilt_step = max(-max_step_y, min(max_step_y, self.tilt_vel))
+            if abs(tilt_step) < 0.25:
                 tilt_step = 0.0
             self.current_tilt += tilt_step
         else:
-            self.tilt_vel *= 0.5
+            self.tilt_vel *= 0.25
 
         self.was_centered = is_centered
 
@@ -558,23 +571,24 @@ class FaceTrackerApp:
         return is_centered
 
     # Draw the camera overlay
-    def draw_hud(self, frame, faces, primary_face, is_centered, fps):
+    def draw_hud(self, frame, faces, primary_face, is_centered, fps, full=False):
         h, w = frame.shape[:2]
         cx, cy = w // 2, h // 2
 
-        # Center crosshair
-        cv2.line(frame, (cx - 15, cy), (cx + 15, cy), (120, 120, 120), 1)
-        cv2.line(frame, (cx, cy - 15), (cx, cy + 15), (120, 120, 120), 1)
+        if full:
+            # Center crosshair
+            cv2.line(frame, (cx - 15, cy), (cx + 15, cy), (120, 120, 120), 1)
+            cv2.line(frame, (cx, cy - 15), (cx, cy + 15), (120, 120, 120), 1)
 
-        # Deadzone box
-        dz_color = (0, 220, 0) if is_centered else (70, 70, 70)
-        cv2.rectangle(
-            frame,
-            (cx - self.deadzone_x, cy - self.deadzone_y),
-            (cx + self.deadzone_x, cy + self.deadzone_y),
-            dz_color,
-            1,
-        )
+            # Deadzone box
+            dz_color = (0, 220, 0) if is_centered else (70, 70, 70)
+            cv2.rectangle(
+                frame,
+                (cx - self.deadzone_x, cy - self.deadzone_y),
+                (cx + self.deadzone_x, cy + self.deadzone_y),
+                dz_color,
+                1,
+            )
 
         # Face boxes
         for (x1, y1, x2, y2, conf) in faces:
@@ -594,9 +608,13 @@ class FaceTrackerApp:
                 fcy = (y1 + y2) // 2
                 cv2.circle(frame, (fcx, fcy), 4, box_color, -1)
                 cv2.arrowedLine(frame, (cx, cy), (fcx, fcy), box_color, 2, tipLength=0.15)
-                label = f"TARGET {conf * 100:.0f}%" if conf <= 1.0 else "TARGET"
-                cv2.putText(frame, label, (x1, max(20, y1 - 8)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 1)
+                if full:
+                    label = f"TARGET {conf * 100:.0f}%" if conf <= 1.0 else "TARGET"
+                    cv2.putText(frame, label, (x1, max(20, y1 - 8)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 1)
+
+        if not full:
+            return
 
         # Top and bottom bars
         overlay = frame.copy()
@@ -676,8 +694,8 @@ class FaceTrackerApp:
                 if dt > 0:
                     fps = 0.9 * fps + 0.1 * (1.0 / dt)
 
-                # Draw the overlay and show the frame
-                self.draw_hud(frame, faces, primary_face, is_centered, fps)
+                # Always draw face box + target arrow; --hud adds full telemetry
+                self.draw_hud(frame, faces, primary_face, is_centered, fps, full=self.args.hud)
                 cv2.imshow("ESP32 Pan-Tilt AI Face Tracker", frame)
 
                 # Handle keyboard shortcuts
@@ -748,10 +766,10 @@ def main():
                         help="Proportional gain for Pan servo (default: 0.025)")
     parser.add_argument("--kp-tilt", type=float, default=0.025,
                         help="Proportional gain for Tilt servo (default: 0.025)")
-    parser.add_argument("--deadzone-x", type=int, default=45,
-                        help="Horizontal deadzone radius in pixels (default: 45)")
-    parser.add_argument("--deadzone-y", type=int, default=30,
-                        help="Vertical deadzone radius in pixels (default: 30)")
+    parser.add_argument("--deadzone-x", type=int, default=55,
+                        help="Horizontal deadzone radius in pixels (default: 55)")
+    parser.add_argument("--deadzone-y", type=int, default=35,
+                        help="Vertical deadzone radius in pixels (default: 35)")
     parser.add_argument("--smooth", type=float, default=0.30,
                         help="Error smoothing 0.1=smooth/slow, 1.0=raw/fast (default: 0.30)")
     parser.add_argument("--flip", type=str, default="both",
@@ -763,6 +781,8 @@ def main():
                         help="Invert Tilt servo movement direction")
     parser.add_argument("--no-serial", action="store_true",
                         help="Force simulation mode without connecting to ESP32")
+    parser.add_argument("--hud", action="store_true",
+                        help="Show tracking boxes/text overlay (default: clean camera view)")
 
     args = parser.parse_args()
 
